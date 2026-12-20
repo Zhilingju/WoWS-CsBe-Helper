@@ -1,0 +1,53 @@
+name: Validate Windows release candidate
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify public release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'release-verify'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $base = 'https://github.com/Zhilingju/wows-/releases/download/v1.1.1/'
+          $hashes = @{
+            'WoWS-CsBe-setup.msi' = 'B9AC7473319810C6F7855F0ABAB8E456BBF579C49229963D54F2C379EDDEABFF'
+            'WoWS-CsBe-setup.msi.sig' = 'BE46A47E23FD3298E43029651935986F65DDFE2AF19AEF5F8641FB3C91249DA0'
+            'WoWS-CsBe-portable.zip' = 'EDC81996FD4836C782CAFEA270404B5BC1CB088996F48FBC8254E1198FC54056'
+            'latest.json' = 'DFDE98B6373A5B032C6ACB3B8F9814EFE58F6AA076D4EA4423965A090DAAD4A9'
+          }
+          foreach ($name in $hashes.Keys) {
+            $f = Join-Path $root $name
+            Invoke-WebRequest ($base+$name) -OutFile $f -TimeoutSec 60
+            if ((Get-FileHash -LiteralPath $f).Hash -ne $hashes[$name]) { throw "Asset hash mismatch: $name" }
+            Write-Output "Verified: $name"
+          }
+          Expand-Archive -LiteralPath (Join-Path $root 'WoWS-CsBe-portable.zip') -DestinationPath (Join-Path $root 'portable')
+      - name: Install on a clean Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'release-verify'
+          $msi=Join-Path $root 'WoWS-CsBe-setup.msi'
+          $app=Join-Path $root 'installed'
+          $log=Join-Path $root 'install.log'
+          $args='/i "'+$msi+'" /qn /norestart APPDIR="'+$app+'" /L*v "'+$log+'"'
+          $p=Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -notin @(0,3010)) {
+            Get-Content $log -Tail 60
+            throw "MSI installation error: $($p.ExitCode)"
+          }
+          $exe=Join-Path $app 'WoWS銫鈹助手.exe'
+          $portable=Join-Path $root 'portable/WoWS銫鈹助手.exe'
+          if (!(Test-Path $exe)) { throw 'Application executable not installed' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $portable).Hash) { throw 'Installed payload mismatch' }
+          if (!(Test-Path (Join-Path $app 'WebView2Loader.dll'))) { throw 'WebView2Loader is absent' }
+          if (Test-Path (Join-Path $app 'portable.flag')) { throw 'Installed app incorrectly marked portable' }
+          Write-Output 'MSI install verified. Payload matches portable build.'
