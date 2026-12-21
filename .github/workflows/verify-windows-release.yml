@@ -10,24 +10,55 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
-      - name: Verify public release assets
+      - name: Verify the current release assets and update manifest
         shell: pwsh
+        env:
+          RELEASE_ID: ${{ github.event.release.id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'release-verify'
           New-Item -ItemType Directory -Path $root | Out-Null
-          $base = 'https://github.com/Zhilingju/wows-/releases/download/v1.1.1/'
-          $hashes = @{
-            'WoWS-CsBe-setup.msi' = 'B9AC7473319810C6F7855F0ABAB8E456BBF579C49229963D54F2C379EDDEABFF'
-            'WoWS-CsBe-setup.msi.sig' = 'BE46A47E23FD3298E43029651935986F65DDFE2AF19AEF5F8641FB3C91249DA0'
-            'WoWS-CsBe-portable.zip' = 'EDC81996FD4836C782CAFEA270404B5BC1CB088996F48FBC8254E1198FC54056'
-            'latest.json' = 'DFDE98B6373A5B032C6ACB3B8F9814EFE58F6AA076D4EA4423965A090DAAD4A9'
+          $metadataPath = if ($env:RELEASE_ID) {
+            if ($env:RELEASE_ID -notmatch '^\d+$') { throw 'Invalid release ID' }
+            $env:RELEASE_ID
+          } else { 'latest' }
+          $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/$metadataPath"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
           }
-          foreach ($name in $hashes.Keys) {
-            $f = Join-Path $root $name
-            Invoke-WebRequest ($base+$name) -OutFile $f -TimeoutSec 60
-            if ((Get-FileHash -LiteralPath $f).Hash -ne $hashes[$name]) { throw "Asset hash mismatch: $name" }
-            Write-Output "Verified: $name"
+          $release = Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 30
+          if ($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v\d+\.\d+\.\d+$') {
+            throw 'Expected a published, stable Windows release.'
+          }
+          $tag = $release.tag_name
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/"
+          $names = 'WoWS-CsBe-setup.msi', 'WoWS-CsBe-setup.msi.sig', 'WoWS-CsBe-portable.zip', 'latest.json'
+          foreach ($name in $names) {
+            $assets = @($release.assets | Where-Object { $_.name -ceq $name })
+            if ($assets.Count -ne 1 -or $assets[0].state -ne 'uploaded' -or
+                $assets[0].digest -notmatch '^sha256:[0-9a-fA-F]{64}$' -or
+                $assets[0].browser_download_url -cne ($base + $name)) {
+              throw "Missing or invalid release asset: $name"
+            }
+            $asset = $assets[0]
+            $file = Join-Path $root $name
+            Invoke-WebRequest -Uri ($base + $name) -OutFile $file -TimeoutSec 90
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ((Get-Item -LiteralPath $file).Length -ne $asset.size -or
+                "sha256:$hash" -ine $asset.digest) { throw "Asset integrity check failed: $name" }
+            Write-Output "Verified $tag asset: $name"
+          }
+          $manifest = Get-Content -LiteralPath (Join-Path $root 'latest.json') -Raw | ConvertFrom-Json
+          $target = $manifest.platforms.'windows-x86_64'
+          $signature = (Get-Content -LiteralPath (Join-Path $root 'WoWS-CsBe-setup.msi.sig') -Raw).Trim()
+          if ($manifest.version -cne $tag.Substring(1) -or
+              $manifest.portable_url -cne ($base + 'WoWS-CsBe-portable.zip') -or
+              $target.url -cne ($base + 'WoWS-CsBe-setup.msi') -or
+              !$signature -or $target.signature.Trim() -cne $signature) {
+            throw "The update manifest does not match the $tag release attachments."
           }
           Expand-Archive -LiteralPath (Join-Path $root 'WoWS-CsBe-portable.zip') -DestinationPath (Join-Path $root 'portable')
       - name: Install on a clean Windows runner
